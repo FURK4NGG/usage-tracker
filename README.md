@@ -8,7 +8,7 @@
 <br><br>
 
 ✅ Works On  
-- Linux distributions: Arch Linux, Debian, Fedora  
+- Linux distributions: Arch Linux, Debian, ~~Fedora~~  
 - Wayland compositors: Hyprland, Sway, and other wlroots-based compositors  
 
 ⚠️ Compatibility  
