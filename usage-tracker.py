@@ -566,20 +566,225 @@ def active_app_id():
     return app
 
 
-def session_locked():
-    # Standalone project: no dependency on Blacklayer/input-activity.
+
+
+_SESSION_STATE_WARNING_SHOWN = False
+
+# Known standalone screen-locker executable names.
+# This list is extensible; it is not tied to one Linux distribution.
+LOCKER_PROCESS_NAMES = {
+    "hyprlock",
+    "swaylock",
+    "gtklock",
+    "waylock",
+    "i3lock",
+    "xsecurelock",
+    "physlock",
+    "slock",
+    "kscreenlocker_greet",
+    "kscreenlocker_g",
+    "gnome-screensaver",
+    "gnome-screensav",
+    "cinnamon-screensaver",
+    "cinnamon-scree",
+    "mate-screensaver",
+    "mate-screensav",
+    "xfce4-screensaver",
+    "xfce4-screensav",
+    "light-locker",
+}
+
+
+def locker_process_running():
+    """Detect known standalone screen lockers through /proc."""
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+
+            process_dir = entry.path
+
+            try:
+                with open(
+                    os.path.join(process_dir, "comm"),
+                    "r",
+                    encoding="utf-8"
+                ) as f:
+                    comm = f.read().strip().lower()
+
+                if comm in LOCKER_PROCESS_NAMES:
+                    return True
+
+                # Check the executable name as well. This helps with
+                # process names that are truncated in /proc/PID/comm.
+                executable = os.path.basename(
+                    os.readlink(os.path.join(process_dir, "exe"))
+                ).lower()
+
+                if executable in LOCKER_PROCESS_NAMES:
+                    return True
+
+            except (OSError, PermissionError):
+                continue
+
+    except OSError:
+        pass
+
+    return False
+
+
+def dbus_screen_locked():
+    """
+    Query available ScreenSaver D-Bus implementations.
+    Returns True/False when a service responds, otherwise None.
+    """
+    if not shutil.which("busctl"):
+        return None
+
+    targets = [
+        (
+            "org.freedesktop.ScreenSaver",
+            "/org/freedesktop/ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+        ),
+        (
+            "org.freedesktop.ScreenSaver",
+            "/ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+        ),
+        (
+            "org.gnome.ScreenSaver",
+            "/org/gnome/ScreenSaver",
+            "org.gnome.ScreenSaver",
+        ),
+    ]
+
+    for service, path, interface in targets:
+        try:
+            p = subprocess.run(
+                [
+                    "busctl", "--user", "call",
+                    service, path, interface, "GetActive"
+                ],
+                capture_output=True,
+                text=True,
+                timeout=1
+            )
+
+            if p.returncode != 0:
+                continue
+
+            result = p.stdout.strip().lower()
+
+            if re.search(r"\bb\s+true\b", result):
+                return True
+
+            if re.search(r"\bb\s+false\b", result):
+                return False
+
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+
+    return None
+
+
+def logind_lock_state():
+    """Return logind LockedHint, or None if unavailable."""
+    session_id = os.environ.get("XDG_SESSION_ID", "").strip()
+
+    if not session_id:
+        try:
+            p = subprocess.run(
+                [
+                    "loginctl",
+                    "show-user",
+                    str(os.getuid()),
+                    "-p",
+                    "Display",
+                    "--value"
+                ],
+                capture_output=True,
+                text=True,
+                timeout=1
+            )
+
+            if p.returncode == 0:
+                session_id = p.stdout.strip()
+
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    if not session_id or session_id in ("-", "0"):
+        return None
+
     try:
         p = subprocess.run(
-            ["loginctl", "show-session", os.environ.get("XDG_SESSION_ID", ""), "-p", "LockedHint", "--value"],
+            [
+                "loginctl",
+                "show-session",
+                session_id,
+                "-p",
+                "LockedHint",
+                "--value"
+            ],
             capture_output=True,
             text=True,
             timeout=1
         )
-        if p.returncode == 0 and p.stdout.strip().lower() == "yes":
+
+        if p.returncode != 0:
+            return None
+
+        state = p.stdout.strip().lower()
+
+        if state == "yes":
             return True
-    except Exception:
+
+        if state == "no":
+            return False
+
+    except (OSError, subprocess.TimeoutExpired):
         pass
-    return False
+
+    return None
+
+
+def session_locked():
+    global _SESSION_STATE_WARNING_SHOWN
+
+    # 1. Standalone locker detection.
+    # A running locker is sufficient evidence of a locked session.
+    if locker_process_running():
+        _SESSION_STATE_WARNING_SHOWN = False
+        return True
+
+    # 2. Query available D-Bus implementations.
+    dbus_state = dbus_screen_locked()
+
+    # 3. Query systemd-logind.
+    logind_state = logind_lock_state()
+
+    # Any positive lock signal takes priority.
+    if dbus_state is True or logind_state is True:
+        _SESSION_STATE_WARNING_SHOWN = False
+        return True
+
+    # At least one supported source explicitly reports unlocked.
+    if dbus_state is False or logind_state is False:
+        _SESSION_STATE_WARNING_SHOWN = False
+        return False
+
+    # Unknown state: fail closed to avoid false usage records.
+    if not _SESSION_STATE_WARNING_SHOWN:
+        print(
+            "[usage-tracker] Lock state unavailable; "
+            "pausing application tracking",
+            flush=True
+        )
+        _SESSION_STATE_WARNING_SHOWN = True
+
+    return True
+
 
 
 def get_hyprland_socket():
@@ -615,11 +820,12 @@ def main():
     event_sock = open_event_socket() if COMPOSITOR == "hyprland" else None
 
     current_app = active_app_id()
-    last_time = time.time()
+    last_mono = time.monotonic()
     last_save = 0.0
 
     while True:
         now = time.time()
+        now_mono = time.monotonic()
 
         # Prefer event-driven active-window updates on Hyprland, with
         # polling as fallback everywhere else (and if the socket drops).
@@ -649,16 +855,36 @@ def main():
             if polled:
                 current_app = polled
 
-        elapsed = min(now - last_time, MAX_SEGMENT)
 
-        if current_app and not session_locked():
-            record_usage(data, current_app, now - elapsed, elapsed)
+        elapsed = min(
+            max(now_mono - last_mono, 0.0),
+            MAX_SEGMENT
+        )
+
+        locked = session_locked()
+
+        # Application tracking and limit notifications
+        # are both disabled while the session is locked.
+        if current_app and not locked:
+
+            record_usage(
+                data,
+                current_app,
+                now - elapsed,
+                elapsed
+            )
+
             if check_limit(data, current_app):
+
                 save_data(data)
+
                 last_save = now
 
+        # Habit timers remain independent of screen lock.
         check_habit_timers()
-        last_time = now
+
+        last_mono = now_mono
+
 
         if now - last_save >= 1:
             cleanup(data)
